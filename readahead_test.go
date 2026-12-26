@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"math/rand/v2"
@@ -489,11 +490,59 @@ func TestCompactPartBytes(t *testing.T) {
 	}) {
 		t.Fatalf("cut merge holds %d records, whole %d, or different ones", len(b), len(a))
 	}
-	files := cut.Levels[1]
-	for i := 1; i < len(files); i++ {
-		if bytes.Equal(files[i-1].Max[:2], files[i].Min[:2]) {
-			t.Fatalf("group %x spans files %d and %d", files[i].Min[:2], i-1, i)
+	// The files of a run hold a part of the keys each: a merge of them all is
+	// cut by every file's blocks, not by those of the largest.
+	po := o
+	po.PartBytes = 8 << 10
+	even, _, err := Compact(ctx, cut, Job{Level: 0, Inputs: cut.Levels[1], Bottom: true}, po, cs.reader(), cs.put)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := read(even, cs); !slices.EqualFunc(read(cut, cs), b, func(x, y Entry) bool {
+		return x.Kind == y.Kind && bytes.Equal(x.Key, y.Key) && bytes.Equal(x.Value, y.Value)
+	}) {
+		t.Fatalf("the merge of a run holds %d records, or different ones", len(b))
+	}
+	for _, f := range even.Levels[1] {
+		if f.Bytes > 2*po.PartBytes {
+			t.Errorf("a part of %d bytes, want about %d", f.Bytes, po.PartBytes)
 		}
+	}
+	for _, files := range [][]FileRef{cut.Levels[1], even.Levels[1]} {
+		for i := 1; i < len(files); i++ {
+			if bytes.Equal(files[i-1].Max[:2], files[i].Min[:2]) {
+				t.Fatalf("group %x spans files %d and %d", files[i].Min[:2], i-1, i)
+			}
+		}
+	}
+}
+
+// TestCompactPartBytesSpaces: a block that spans two key spaces is in the
+// parts of both and starts before the second, which is not cut there.
+func TestCompactPartBytesSpaces(t *testing.T) {
+	ctx := context.Background()
+	o := Options{L0Trigger: 1, BlockBytes: 256, PartBytes: 1, Workers: 4}
+	st := newMemStore()
+	var v Version
+	var err error
+	for table := range 2 {
+		var in []Entry
+		for i := table; i < 400; i += 2 {
+			in = append(in, Entry{Key: fmt.Appendf(nil, "%c%03d", 'A'+i/100, i%100), Kind: KindPut, Value: []byte("a value")})
+		}
+		if v, _, err = Flush(ctx, v, in, o, st.put); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if v, _, err = Compact(ctx, v, Job{Level: 0, Inputs: v.Levels[0], Bottom: true}, o, st.reader(), st.put); err != nil {
+		t.Fatal(err)
+	}
+	it, err := st.reader().Iter(ctx, v, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collect(t, it); len(got) != 400 || len(v.Levels[1]) < 8 {
+		t.Fatalf("%d records in %d files, want 400 in 8 or more", len(got), len(v.Levels[1]))
 	}
 }
 
