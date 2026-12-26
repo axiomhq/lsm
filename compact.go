@@ -42,7 +42,8 @@ type Options struct {
 	// partition is cut at block boundaries of its overlap files into
 	// pieces of about PartBytes of them, at a group boundary where the
 	// space has a Group policy, so a merge into one large file still runs
-	// on Workers. Each piece writes files of its own.
+	// on Workers. Each piece writes files of its own. A job with no overlap
+	// is cut by the blocks of all its inputs, in the same way.
 	PartBytes int64
 	// MaxTableAge bounds how long a write stays above the bottom level:
 	// Pick compacts a file whose Oldest is older than this down a level
@@ -1033,65 +1034,35 @@ func (o Options) cut(p partition) []partition {
 }
 
 // cutInputs cuts a no-overlap partition p into pieces of about o.PartBytes of
-// total input bytes using the largest input table's block boundaries in [lo, hi).
+// the inputs' blocks in [lo, hi), each at the first key of a block, or at the
+// start of its group with the space's Group policy.
 func (o Options) cutInputs(p partition, inputs []named) []partition {
-	if o.PartBytes <= 0 || len(inputs) == 0 {
+	if o.PartBytes <= 0 {
 		return []partition{p}
 	}
-	var guide *named
-	var guideBytes, totalBytes int64
-	for i := range inputs {
-		idx := inputs[i].t.index
-		if len(idx) == 0 {
-			continue
-		}
-		var inPart int64
-		for _, b := range idx {
-			if p.lo != nil && bytes.Compare(b.last, p.lo) < 0 {
-				continue
+	var blocks []blockIndex
+	for _, n := range inputs {
+		for _, b := range n.t.index {
+			if (p.lo == nil || bytes.Compare(b.last, p.lo) >= 0) && (p.hi == nil || bytes.Compare(b.first, p.hi) < 0) {
+				blocks = append(blocks, b)
 			}
-			if p.hi != nil && bytes.Compare(b.first, p.hi) >= 0 {
-				break
-			}
-			inPart += b.length
-		}
-		totalBytes += inPart
-		if inPart > guideBytes {
-			guideBytes = inPart
-			guide = &inputs[i]
 		}
 	}
-	if guide == nil || totalBytes <= o.PartBytes {
-		return []partition{p}
-	}
-	// Scale PartBytes to the guide table's share of totalBytes.
-	step := max(o.PartBytes*guideBytes/totalBytes, 1)
+	slices.SortFunc(blocks, func(a, b blockIndex) int { return bytes.Compare(a.first, b.first) })
 	var out []partition
 	lo, acc := p.lo, int64(0)
-	var last []byte
-	var group func([]byte) int
-	for _, b := range guide.t.index {
-		if p.lo != nil && bytes.Compare(b.last, p.lo) < 0 {
-			continue
-		}
-		if p.hi != nil && bytes.Compare(b.first, p.hi) >= 0 {
-			break
-		}
-		if group == nil && len(b.first) > 0 {
-			group = o.Spaces[b.first[0]].Group
-		}
-		next := b.first
-		at := last != nil && acc >= step && (lo == nil || bytes.Compare(next, lo) > 0) && (p.hi == nil || bytes.Compare(next, p.hi) < 0)
-		if at && group != nil {
-			k, m := group(next), group(last)
-			at = k != m || !bytes.Equal(next[:k], last[:m])
-		}
-		if at {
-			out = append(out, partition{lo: lo, hi: next})
-			lo, acc = next, 0
+	for _, b := range blocks {
+		if acc >= o.PartBytes {
+			at := b.first
+			if group := o.Spaces[at[0]].Group; group != nil {
+				at = at[:group(at)]
+			}
+			if bytes.Compare(at, lo) > 0 {
+				out = append(out, partition{lo: lo, hi: at})
+				lo, acc = at, 0
+			}
 		}
 		acc += b.length
-		last = b.last
 	}
 	return append(out, partition{lo: lo, hi: p.hi})
 }
