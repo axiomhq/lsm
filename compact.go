@@ -78,6 +78,15 @@ type Options struct {
 	// of a version into new tables, as when an index splits in two. The
 	// entry's bytes are valid only during the call.
 	Keep func(Entry) bool
+	// Rewrite, when set, gives each entry of a compaction's output its
+	// value, or drops the entry when keep is false; an error ends the
+	// compaction. It gets the entry as the merge resolves it, after Keep.
+	// The merges call it at once, from up to Workers goroutines. The entry's
+	// bytes are valid only during the call, and value must stay as it is
+	// until the merge's next call. A caller drops the parts of a value that
+	// its other records hide, which the merge cannot know. A file that a job
+	// moves or leaves as it is does not pass through it.
+	Rewrite func(Entry) (value []byte, keep bool, err error)
 }
 
 // SpacePolicy is one key space's merge policy.
@@ -1258,6 +1267,16 @@ func (c *compaction) writePartition(ctx context.Context, pi int, p partition) (e
 		e := Entry{Key: in.Key(), Kind: in.Kind(), Value: in.Value()}
 		if c.o.Keep != nil && !c.o.Keep(e) {
 			continue
+		}
+		if c.o.Rewrite != nil {
+			value, keep, err := c.o.Rewrite(e)
+			if err != nil {
+				return err
+			}
+			if !keep {
+				continue
+			}
+			e.Value = value
 		}
 		if w != nil && (e.Key[0] != space || !w.fits(e, c.o.fileBytes(space))) {
 			if err := finish(); err != nil {

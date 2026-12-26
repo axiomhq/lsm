@@ -545,3 +545,69 @@ func TestCompactKeep(t *testing.T) {
 		t.Fatalf("the two sides hold %d entries, the version %d, or a value differs", len(got), len(want))
 	}
 }
+
+// TestCompactRewrite: a bottom job over every file with Rewrite writes the
+// values it gives and drops what it refuses, whole partitions among them, and
+// its error ends the job.
+func TestCompactRewrite(t *testing.T) {
+	ctx := context.Background()
+	st, v, _, o := compactFixture(t)
+	var all []FileRef
+	for _, l := range v.Levels {
+		all = append(all, l...)
+	}
+	job := Job{Level: 0, Inputs: all, Bottom: true}
+	read := func(st *memStore, v Version) map[string]string {
+		it, err := st.reader().Iter(ctx, v, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for ok := it.SeekGE(nil); ok; ok = it.Next() {
+			if it.Kind() != KindDelete {
+				out[string(it.Key())] = string(it.Value())
+			}
+		}
+		if err := it.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	resolved := read(st, v)
+	if len(resolved) == 0 {
+		t.Fatal("no entries")
+	}
+	odd := func(key []byte) bool { return key[len(key)-1]%2 == 1 }
+	short := map[string]string{}
+	for k, val := range resolved {
+		if odd([]byte(k)) {
+			short[k] = val[:len(val)/2]
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		f    func(Entry) ([]byte, bool, error)
+		want map[string]string
+	}{
+		{"same", func(e Entry) ([]byte, bool, error) { return e.Value, true, nil }, resolved},
+		{"odd, half", func(e Entry) ([]byte, bool, error) { return e.Value[:len(e.Value)/2], odd(e.Key), nil }, short},
+		{"none", func(Entry) ([]byte, bool, error) { return nil, false, nil }, map[string]string{}},
+	} {
+		o := o
+		o.Rewrite = tc.f
+		s := st.clone()
+		out, _, err := Compact(ctx, v, job, o, s.reader(), s.put)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := read(s, out); !maps.Equal(got, tc.want) {
+			t.Errorf("%s: %d entries, want %d, or a value differs", tc.name, len(got), len(tc.want))
+		}
+	}
+	failed := errors.New("rewrite failed")
+	o.Rewrite = func(Entry) ([]byte, bool, error) { return nil, false, failed }
+	s := st.clone()
+	if _, _, err := Compact(ctx, v, job, o, s.reader(), s.put); !errors.Is(err, failed) {
+		t.Errorf("Compact returned %v, want the error of Rewrite", err)
+	}
+}
